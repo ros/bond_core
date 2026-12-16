@@ -552,7 +552,13 @@ void Bond::bondStatusCB(const bond::msg::Status & msg)
       sister_instance_id_ = msg.instance_id;
     }
 
-    if (msg.active) {
+    if (msg.instance_id != sister_instance_id_) {
+      //  Ignore any instance other than the sister, e.g. a stale one from a restart
+      RCLCPP_DEBUG(
+        node_logging_->get_logger(),
+        "Ignoring status for bond %s from instance %s, sister is %s",
+        id_.c_str(), msg.instance_id.c_str(), sister_instance_id_.c_str());
+    } else if (msg.active) {
       std::unique_lock<std::mutex> lock(state_machine_mutex_);
       sm_.SisterAlive();
     } else {

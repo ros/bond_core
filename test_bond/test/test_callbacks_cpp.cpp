@@ -27,8 +27,11 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include <gtest/gtest.h>
-#include <string>
+#include <atomic>
 #include <chrono>
+#include <memory>
+#include <string>
+#include <thread>
 
 #ifndef _WIN32
 # include <uuid/uuid.h>
@@ -36,6 +39,7 @@
 # include <rpc.h>
 #endif
 
+#include "bond/msg/status.hpp"
 #include "bondcpp/bond.hpp"
 
 #include "rclcpp/duration.hpp"
@@ -133,6 +137,47 @@ TEST_F(TestCallbacksCpp, remoteNeverConnects)
 
   EXPECT_FALSE(a1->waitUntilFormed(rclcpp::Duration(4.0s)));
   EXPECT_TRUE(a1->waitUntilBroken(rclcpp::Duration(10.0s)));
+
+  isRunning = false;
+  runThread.join();
+}
+
+// Status from an instance other than the sister must not affect a formed bond.
+TEST_F(TestCallbacksCpp, ignoreThirdInstance)
+{
+  auto nh = rclcpp::Node::make_shared("test_callbacks_cpp_3");
+  std::string id = genId();
+  auto a = std::make_shared<bond::Bond>(TOPIC, id, nh);
+  auto b = std::make_shared<bond::Bond>(TOPIC, id, nh);
+  auto pub = nh->create_publisher<bond::msg::Status>(TOPIC, rclcpp::QoS(5));
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(nh);
+
+  a->start();
+  b->start();
+
+  std::atomic<bool> isRunning {true};
+  auto runThread = std::thread(
+    [&isRunning, &executor]() {
+      while (isRunning) {
+        executor.spin_some();
+      }
+    });
+
+  ASSERT_TRUE(a->waitUntilFormed(rclcpp::Duration(5.0s)));
+  ASSERT_TRUE(b->waitUntilFormed(rclcpp::Duration(5.0s)));
+
+  bond::msg::Status stale;
+  stale.id = id;
+  stale.instance_id = genId();
+  stale.active = false;
+  for (int i = 0; i < 10; ++i) {
+    pub->publish(stale);
+    std::this_thread::sleep_for(100ms);
+  }
+
+  EXPECT_FALSE(a->isBroken());
+  EXPECT_FALSE(b->isBroken());
 
   isRunning = false;
   runThread.join();
