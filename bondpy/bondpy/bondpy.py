@@ -33,7 +33,7 @@ import time
 import uuid
 
 from bond.msg import Constants, Status
-from bondpy.BondSM_sm import BondSM_sm
+from bondpy.BondSM_sm import BondSM_sm, SM
 
 import rclpy
 from rclpy.duration import Duration
@@ -106,6 +106,11 @@ class Bond(object):
         self.node = node
         self.instance_id = str(uuid.uuid4())
         self.sister_instance_id = None
+        # Wall-clock creation time, so a sister can tell us from a stale instance
+        self.instance_start_ns = time.time_ns()
+        self.sister_start_ns = 0
+        self.reform_on_restart = False
+        self.broken_locally = False
         self.on_broken = on_broken
         self.on_formed = on_formed
         self.is_shutdown = False
@@ -167,6 +172,16 @@ class Bond(object):
         self.__heartbeat_period = as_float_duration(per)
     heartbeat_period = property(get_heartbeat_period, set_heartbeat_period)
 
+    # \brief Re-form the bond when a newer sister instance appears.
+    #
+    # Off by default. When on, a bond that was not broken locally goes back to
+    # waiting for its sister when a sister instance with a newer start time shows
+    # up (e.g. the sister's process restarted), and calls on_formed again once it
+    # connects. A formed bond whose sister is replaced breaks first.
+    def set_reform_on_restart(self, reform):
+        assert not self.__started
+        self.reform_on_restart = reform
+
     # \brief Starts the bond and connects to the sister process.
     def start(self):
         with self.lock:
@@ -225,28 +240,56 @@ class Bond(object):
 
     def _on_bond_status(self, msg):
         # Filters out messages from other bonds and messages from ourself
-        if msg.id == self.id and msg.instance_id != self.instance_id:
-            with self.lock:
-                if not self.sister_instance_id:
-                    self.sister_instance_id = msg.instance_id
-
-                if msg.instance_id != self.sister_instance_id:
-                    self.node.get_logger().error(
-                        f'More than two locations are trying to use a single bond \
-                        (topic: {self.topic}, id: {self.id}).  ' +
-                        'You should only instantiate at most two bond instances for each \
-                        (topic, id) pair.')
+        if msg.id != self.id or msg.instance_id == self.instance_id:
+            return
+        with self.lock:
+            if msg.instance_id != self.sister_instance_id:
+                # Only an instance newer than the current sister can take its place;
+                # anything else is stale, e.g. left over from a restart.
+                newer = not self.sister_instance_id or \
+                    msg.instance_start_ns > self.sister_start_ns
+                # A dying instance is never adopted as a new sister.
+                if not newer or not msg.active:
+                    self.node.get_logger().debug(
+                        f'Ignoring status for bond {self.id} from instance '
+                        f'{msg.instance_id}, sister is {self.sister_instance_id}')
                     return
 
-                if msg.active:
-                    self.sm.SisterAlive()
-                else:
-                    self.sm.SisterDead()
+                if self.sm.getState().getName() != 'SM.WaitingForSister':
+                    # Bonded (or dead) and a newer instance showed up: the sister restarted.
+                    if not self.reform_on_restart or self.broken_locally:
+                        self.node.get_logger().debug(
+                            f'Ignoring newer instance {msg.instance_id} for bond '
+                            f'{self.id}, not re-forming')
+                        return
+                    self.node.get_logger().info(
+                        f'Sister of bond {self.id} restarted '
+                        f'(instance {msg.instance_id}), re-forming')
+                    if self.sm.getState().getName() != 'SM.Dead':
+                        self.sm.SisterDead()
+                    self._reform()
+                self.sister_instance_id = msg.instance_id
+                self.sister_start_ns = msg.instance_start_ns
 
-                    # Immediate ack for sister's death notification
-                    if self.sister_died_first:
-                        self._publish(False)
-            self._flush_pending_callbacks()
+            if msg.active:
+                self.sm.SisterAlive()
+            else:
+                self.sm.SisterDead()
+
+                # Immediate ack for sister's death notification
+                if self.sister_died_first:
+                    self._publish(False)
+        self._flush_pending_callbacks()
+
+    def _reform(self):
+        # Caller holds self.lock. Pending on_broken stays queued ahead of on_formed.
+        self.sm.setState(SM.WaitingForSister)
+        self.sister_instance_id = None
+        self.sister_start_ns = 0
+        self.sister_died_first = False
+        self.disconnect_timer.cancel()
+        self.connect_timer.reset()
+        self.condition.notify_all()
 
     def _publish(self, active):
         msg = Status()
@@ -256,20 +299,26 @@ class Bond(object):
         msg.active = active
         msg.heartbeat_timeout = self.heartbeat_timeout
         msg.heartbeat_period = self.heartbeat_period
+        msg.instance_start_ns = self.instance_start_ns
         self.pub.publish(msg)
 
     def _publishing_thread(self):
         with self.lock:
-            # Publishing ALIVE
-            while not self.is_shutdown and \
-                  self.sm.getState().getName() in ['SM.WaitingForSister', 'SM.Alive']:
-                self._publish(True)
-                self.condition.wait(self.heartbeat_period)
-
-            # Publishing DEAD
-            while not self.is_shutdown and self.sm.getState().getName() == 'SM.AwaitSisterDeath':
-                self._publish(False)
-                self.condition.wait(Constants.DEAD_PUBLISH_PERIOD)
+            while not self.is_shutdown:
+                state = self.sm.getState().getName()
+                if state in ['SM.WaitingForSister', 'SM.Alive']:
+                    # Publishing ALIVE
+                    self._publish(True)
+                    self.condition.wait(self.heartbeat_period)
+                elif state == 'SM.AwaitSisterDeath':
+                    # Publishing DEAD
+                    self._publish(False)
+                    self.condition.wait(Constants.DEAD_PUBLISH_PERIOD)
+                elif self.reform_on_restart and not self.broken_locally:
+                    # Dead, but may re-form if the sister restarts
+                    self.condition.wait(self.heartbeat_period)
+                else:
+                    break
 
     def _flush_pending_callbacks(self):
         callbacks = []
@@ -370,6 +419,7 @@ class Bond(object):
     # \brief Breaks the bond, notifying the other process.
     def break_bond(self):
         with self.lock:
+            self.broken_locally = True
             self.sm.Die()
             self._publish(False)
         self._flush_pending_callbacks()
