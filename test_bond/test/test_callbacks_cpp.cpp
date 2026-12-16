@@ -38,9 +38,12 @@
 
 #include "bondcpp/bond.hpp"
 
+#include "rclcpp/context.hpp"
 #include "rclcpp/duration.hpp"
+#include "rclcpp/executor_options.hpp"
 #include "rclcpp/executors/single_threaded_executor.hpp"
 #include "rclcpp/node.hpp"
+#include "rclcpp/node_options.hpp"
 #include "rclcpp/utilities.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 
@@ -136,4 +139,45 @@ TEST_F(TestCallbacksCpp, remoteNeverConnects)
 
   isRunning = false;
   runThread.join();
+}
+
+// A formed bond destroyed after its context was shut down must not throw out of the destructor.
+TEST(TestBondAfterShutdown, destroyFormedBondAfterShutdown)
+{
+  // The wait functions check the default context; the bond's node uses its own.
+  rclcpp::init(0, nullptr);
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto node = std::make_shared<rclcpp::Node>(
+    "test_bond_after_shutdown", rclcpp::NodeOptions().context(context));
+  std::string id = genId();
+  auto a = std::make_shared<bond::Bond>(TOPIC, id, node);
+  auto b = std::make_shared<bond::Bond>(TOPIC, id, node);
+
+  rclcpp::ExecutorOptions executor_options;
+  executor_options.context = context;
+  rclcpp::executors::SingleThreadedExecutor executor(executor_options);
+  executor.add_node(node);
+
+  a->start();
+  b->start();
+
+  std::atomic<bool> isRunning {true};
+  auto runThread = std::thread(
+    [&isRunning, &executor]() {
+      while (isRunning) {
+        executor.spin_some();
+      }
+    });
+
+  EXPECT_TRUE(a->waitUntilFormed(rclcpp::Duration(5.0s)));
+  EXPECT_TRUE(b->waitUntilFormed(rclcpp::Duration(5.0s)));
+
+  isRunning = false;
+  runThread.join();
+
+  context->shutdown("test");
+  EXPECT_NO_THROW(a.reset());
+  EXPECT_NO_THROW(b.reset());
+  rclcpp::shutdown();
 }
