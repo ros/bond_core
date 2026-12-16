@@ -181,3 +181,44 @@ TEST(TestBondAfterShutdown, destroyFormedBondAfterShutdown)
   EXPECT_NO_THROW(b.reset());
   rclcpp::shutdown();
 }
+
+// The bond is destroyed from another thread while a timer callback is still
+// running user code. The callback must keep the bond alive until it returns.
+TEST_F(TestCallbacksCpp, destroyDuringTimerCallback)
+{
+  auto nh = rclcpp::Node::make_shared("test_callbacks_cpp_3");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(nh);
+
+  std::promise<void> in_callback;
+  std::promise<void> release_callback;
+  auto release_future = release_callback.get_future();
+
+  auto bond = std::make_shared<bond::Bond>(TOPIC, genId(), nh);
+  bond->setConnectTimeout(0.2);
+  // Without a sister the connect timeout breaks the bond from the connect timer callback.
+  bond->setBrokenCallback(
+    [&in_callback, &release_future]() {
+      in_callback.set_value();
+      release_future.wait();
+    });
+  bond->start();
+
+  std::atomic<bool> isRunning {true};
+  auto runThread = std::thread(
+    [&isRunning, &executor]() {
+      while (isRunning) {
+        executor.spin_some();
+      }
+    });
+
+  ASSERT_EQ(in_callback.get_future().wait_for(5s), std::future_status::ready);
+  bond.reset();
+  release_callback.set_value();
+
+  // Let the callback return into the (formerly freed) bond before stopping the executor.
+  std::this_thread::sleep_for(500ms);
+
+  isRunning = false;
+  runThread.join();
+}
