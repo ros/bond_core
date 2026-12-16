@@ -52,6 +52,7 @@
 #include "rclcpp/create_subscription.hpp"
 #include "rclcpp/create_timer.hpp"
 #include "rclcpp/duration.hpp"
+#include "rclcpp/exceptions.hpp"
 #include "rclcpp/logging.hpp"
 #include "rclcpp/parameter.hpp"
 #include "rclcpp/qos.hpp"
@@ -168,7 +169,17 @@ Bond::~Bond()
   if (!started_) {
     return;
   }
-  breakBond();
+  // After shutdown the context is invalid: creating the dead-publishing timer or publishing
+  // would throw out of the destructor. The context can also go invalid during breakBond().
+  if (node_base_->get_context()->is_valid()) {
+    try {
+      breakBond();
+    } catch (const rclcpp::exceptions::RCLErrorBase &) {
+      RCLCPP_DEBUG(
+        node_logging_->get_logger(), "Bond %s (%s) not broken on destruction",
+        id_.c_str(), instance_id_.c_str());
+    }
+  }
   if (rclcpp::ok() && !waitUntilBroken(rclcpp::Duration(100ms))) {
     RCLCPP_DEBUG(
       node_logging_->get_logger(), "Bond failed to break on destruction %s (%s)",
