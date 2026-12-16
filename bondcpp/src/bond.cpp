@@ -125,6 +125,9 @@ Bond::Bond(
   disable_heartbeat_timeout_ =
     node_params_->get_parameter(bond::msg::Constants::DISABLE_HEARTBEAT_TIMEOUT_PARAM).as_bool();
 
+  instance_start_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+
   setupConnections();
 
   pub_ = rclcpp::create_publisher<bond::msg::Status>(
@@ -534,6 +537,7 @@ bool Bond::isStateWaitingForSister()
 
 void Bond::breakBond()
 {
+  broken_locally_ = true;
   if (!isStateDead()) {
     {
       std::unique_lock<std::mutex> lock(state_machine_mutex_);
@@ -578,32 +582,96 @@ void Bond::bondStatusCB(const bond::msg::Status & msg)
   }
 
   //  Filters out messages from other bonds and messages from ourself
-  if (msg.id == id_ && msg.instance_id != instance_id_) {
-    if (sister_instance_id_.empty()) {
-      sister_instance_id_ = msg.instance_id;
-    }
+  if (msg.id != id_ || msg.instance_id == instance_id_) {
+    flushPendingCallbacks();
+    return;
+  }
 
-    if (msg.instance_id != sister_instance_id_) {
-      //  Ignore any instance other than the sister, e.g. a stale one from a restart
+  if (msg.instance_id != sister_instance_id_) {
+    //  Only an instance newer than the current sister can take its place;
+    //  anything else is stale, e.g. left over from a restart.
+    const bool newer = sister_instance_id_.empty() || msg.instance_start_ns > sister_start_ns_;
+    //  A dying instance is never adopted as a new sister.
+    if (!newer || !msg.active) {
       RCLCPP_DEBUG(
         node_logging_->get_logger(),
         "Ignoring status for bond %s from instance %s, sister is %s",
         id_.c_str(), msg.instance_id.c_str(), sister_instance_id_.c_str());
-    } else if (msg.active) {
-      std::unique_lock<std::mutex> lock(state_machine_mutex_);
-      sm_.SisterAlive();
-    } else {
-      {
+      flushPendingCallbacks();
+      return;
+    }
+
+    if (!isStateWaitingForSister()) {
+      //  Bonded (or dead) and a newer instance showed up: the sister restarted.
+      if (!reform_on_restart_ || broken_locally_) {
+        RCLCPP_DEBUG(
+          node_logging_->get_logger(),
+          "Ignoring newer instance %s for bond %s, not re-forming",
+          msg.instance_id.c_str(), id_.c_str());
+        flushPendingCallbacks();
+        return;
+      }
+      RCLCPP_INFO(
+        node_logging_->get_logger(),
+        "Sister of bond %s restarted (instance %s), re-forming",
+        id_.c_str(), msg.instance_id.c_str());
+      if (!isStateDead()) {
         std::unique_lock<std::mutex> lock(state_machine_mutex_);
         sm_.SisterDead();
       }
-      //  Immediate ack for sister's death notification
-      if (sisterDiedFirst_) {
-        publishStatus(false);
-      }
+      //  Report the break before the bond can form again
+      flushPendingCallbacks();
+      reform();
+    }
+    adoptSister(msg);
+  }
+
+  if (msg.active) {
+    std::unique_lock<std::mutex> lock(state_machine_mutex_);
+    sm_.SisterAlive();
+  } else {
+    {
+      std::unique_lock<std::mutex> lock(state_machine_mutex_);
+      sm_.SisterDead();
+    }
+    //  Immediate ack for sister's death notification
+    if (sisterDiedFirst_) {
+      publishStatus(false);
     }
   }
   flushPendingCallbacks();
+}
+
+void Bond::adoptSister(const bond::msg::Status & msg)
+{
+  sister_instance_id_ = msg.instance_id;
+  sister_start_ns_ = msg.instance_start_ns;
+}
+
+void Bond::reform()
+{
+  {
+    std::unique_lock<std::mutex> lock(state_machine_mutex_);
+    sm_.setState(SM::WaitingForSister);
+  }
+  sister_instance_id_.clear();
+  sister_start_ns_ = 0;
+  sisterDiedFirst_ = false;
+  deadpublishingTimerCancel();
+  disconnectTimerCancel();
+  disconnect_timer_reset_flag_ = false;
+  connect_timer_reset_flag_ = true;
+  connectTimerReset();
+  publishingTimerReset();
+}
+
+void Bond::setReformOnRestart(bool reform)
+{
+  if (started_) {
+    RCLCPP_ERROR(node_logging_->get_logger(), "Cannot set reform after calling start()");
+    return;
+  }
+  reform_on_restart_ = reform;
 }
 
 void Bond::doPublishing()
@@ -629,6 +697,7 @@ void Bond::publishStatus(bool active)
   msg->active = active;
   msg->heartbeat_timeout = static_cast<float>(heartbeat_timeout_.seconds());
   msg->heartbeat_period = static_cast<float>(heartbeat_period_.seconds());
+  msg->instance_start_ns = instance_start_ns_;
   if (pub_->get_subscription_count() < 1) {return;}
   pub_->publish(std::move(msg));
 }

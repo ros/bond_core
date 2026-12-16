@@ -182,6 +182,23 @@ public:
 
   /** \brief Sets the formed callback.
    */
+  /**
+   * \brief Re-form the bond when a newer sister instance appears.
+   *
+   * Off by default. When on, a bond that was not broken locally goes back to
+   * waiting for its sister when a sister instance with a newer start time shows
+   * up (e.g. the sister's process restarted), and calls the formed callback again
+   * once it connects. A formed bond whose sister is replaced breaks first.
+   */
+  BONDCPP_PUBLIC
+  void setReformOnRestart(bool reform);
+
+  BONDCPP_PUBLIC
+  bool getReformOnRestart() const {return reform_on_restart_;}
+
+  BONDCPP_PUBLIC
+  int64_t getInstanceStartNs() const {return instance_start_ns_;}
+
   BONDCPP_PUBLIC
   void setFormedCallback(EventCallback on_formed);
 
@@ -238,6 +255,8 @@ private:
   void publishStatus(bool active);
 
   void flushPendingCallbacks();
+  void adoptSister(const bond::msg::Status & msg);
+  void reform();
 
   bool isStateAlive();
   bool isStateAwaitSisterDeath();
@@ -265,6 +284,10 @@ private:
   std::string id_;
   std::string instance_id_;
   std::string sister_instance_id_;
+  int64_t instance_start_ns_ {0};
+  int64_t sister_start_ns_ {0};
+  bool reform_on_restart_ {false};
+  bool broken_locally_ {false};
 
   std::mutex callbacks_mutex_;
   std::vector<EventCallback> pending_callbacks_;

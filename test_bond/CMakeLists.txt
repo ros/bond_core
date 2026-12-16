@@ -54,6 +54,14 @@ if(BUILD_TESTING)
     target_link_libraries(test_callbacks_cpp "${cpp_typesupport_target}")
   endif()
 
+  ament_add_gtest(test_peer_identity_cpp test/test_peer_identity_cpp.cpp)
+  if(TARGET test_peer_identity_cpp)
+    target_link_libraries(test_peer_identity_cpp ${uuid_ABS_PATH})
+    target_link_libraries(test_peer_identity_cpp
+      bondcpp::bondcpp
+      rclcpp::rclcpp)
+  endif()
+
   #  ament_add_gtest(test_callbacks_cpp_exc test/test_callbacks_cpp_exc.cpp)
   #  if(TARGET test_callbacks_cpp_exc)
   #    target_include_directories(test_callbacks_cpp_exc PRIVATE include)
