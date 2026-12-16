@@ -204,12 +204,16 @@ void Bond::connectTimerReset()
 {
   // Callback function of connect timer
   auto connectTimerResetCallback =
-    [this]() -> void
+    [weak_this = weak_from_this()]() -> void
     {
-      if (connect_timer_reset_flag_ && started_) {
-        onConnectTimeout();
-        connect_timer_->cancel();
-        connect_timer_reset_flag_ = false;
+      auto self = weak_this.lock();
+      if (!self) {
+        return;
+      }
+      if (self->connect_timer_reset_flag_ && self->started_) {
+        self->onConnectTimeout();
+        self->connect_timer_->cancel();
+        self->connect_timer_reset_flag_ = false;
       }    // flag is needed to have valid callback
     };
   // Connect timer started on node
@@ -241,12 +245,16 @@ void Bond::disconnectTimerReset()
 {
   // Callback function of disconnect timer
   auto disconnectTimerResetCallback =
-    [this]() -> void
+    [weak_this = weak_from_this()]() -> void
     {
-      if (disconnect_timer_reset_flag_ && started_) {
-        onDisconnectTimeout();
-        disconnect_timer_->cancel();
-        disconnect_timer_reset_flag_ = false;
+      auto self = weak_this.lock();
+      if (!self) {
+        return;
+      }
+      if (self->disconnect_timer_reset_flag_ && self->started_) {
+        self->onDisconnectTimeout();
+        self->disconnect_timer_->cancel();
+        self->disconnect_timer_reset_flag_ = false;
       }    // flag is needed to have valid callback
     };
   //  Disconnect timer started on node
@@ -284,13 +292,17 @@ void Bond::heartbeatTimerReset()
 
   //  Callback function of heartbeat timer
   auto heartbeatTimerResetCallback =
-    [this]() -> void
+    [weak_this = weak_from_this()]() -> void
     {
-      if (!started_ || disable_heartbeat_timeout_) {
+      auto self = weak_this.lock();
+      if (!self) {
+        return;
+      }
+      if (!self->started_ || self->disable_heartbeat_timeout_) {
         return;
       }
 
-      onHeartbeatTimeout();
+      self->onHeartbeatTimeout();
     };
   //    heartbeat timer started on node
   heartbeat_timer_ = rclcpp::create_wall_timer(
@@ -320,9 +332,13 @@ void Bond::publishingTimerReset()
 {
   //  Callback function of publishing timer
   auto publishingTimerResetCallback =
-    [this]() -> void
+    [weak_this = weak_from_this()]() -> void
     {
-      doPublishing();
+      auto self = weak_this.lock();
+      if (!self) {
+        return;
+      }
+      self->doPublishing();
     };
   //  publishing timer started on node
   publishing_timer_ = rclcpp::create_wall_timer(
@@ -354,9 +370,13 @@ void Bond::deadpublishingTimerReset()
 {
   //  callback function of dead publishing timer which will publish data when bond is broken
   auto deadpublishingTimerResetCallback =
-    [this]() -> void
+    [weak_this = weak_from_this()]() -> void
     {
-      doPublishing();
+      auto self = weak_this.lock();
+      if (!self) {
+        return;
+      }
+      self->doPublishing();
     };
 
   //  dead publishing timer started on node
